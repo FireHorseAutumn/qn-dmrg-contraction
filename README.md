@@ -1,84 +1,39 @@
 # qn-dmrg-contraction
 
-Quantum-number-blocked tensor contraction for DMRG: fuse block-index lookup
-with batched multiplication over symmetry sectors, instead of one dense GEMM
-call per block.
+The density-matrix renormalization group, or DMRG, approximates quantum states with networks of tensors. Conserved quantities such as particle number split those tensors into many dense blocks of different sizes. Applying an operator then becomes a sequence of small matrix multiplications, one for each compatible set of symmetry sectors.
 
-## Vendor gap
+The proposed optimization was to consolidate tiny-block launches in a persistent CUDA kernel while leaving large blocks to cuBLAS. This repository tests whether the block statistics leave enough work for that kernel to matter.
 
-cuBLAS sees only dense GEMMs. DMRG tensors are block-diagonal by Abelian
-symmetry (U(1) particle number, S_z) with varying block sizes — structural
-sparsity no vendor library exploits.
+**For the measured profiles, they do not.** The project stopped before building the persistent kernel. What remains is a deterministic sector-profile generator, a dense reference contraction, a per-block cuBLAS baseline, and the measurements that rejected the proposed optimization.
 
-## Physics payload
+## Why the idea stopped
 
-The most immediate unconventional-superconductivity lane of this portfolio:
-iron-based superconductors, bilayer nickelates (La₃Ni₂O₇), quantum spin
-liquids.
+On the one-dimensional single-band profiles, a few large blocks dominate arithmetic:
 
-## Design-first
+- For the `t-J L=64` profile at `chi>=512`, the top eight blocks carry at least `96%` of contraction FLOPs while blocks with `max(m,k,n)<64` account for at most `3%` of wall time.
+- The half-filled Hubbard profile crosses the same boundary at `chi>=256`.
+- Even on the cylinder and two-orbital profiles with more sectors, the tiny-block tail falls to at most `8%` of full matrix-vector wall time by `chi=512`.
 
-This is an algorithm project with a kernel inside, not a kernel project:
-the kernel idea lives or dies on the block-size statistics of the symmetry
-sectors, so the analysis and the gates were written before any CUDA. The
-design is done; rung 1 (generator, oracle, baseline, gate 0) is built.
+A tail-only kernel cannot deliver the required `2x` speedup on the full operation when its addressable share is that small. Building it would optimize the wrong part of the workload. The decision rule, sector histograms, and timing tables are preserved in [DESIGN.md](DESIGN.md).
 
-## Deliverable
+## What was validated
 
-[`DESIGN.md`](DESIGN.md) — the design note: tensor/block data layout,
-sector combinatorics for the MVP target (1D Hubbard / t–J chain,
-U(1)xU(1)), the fusion boundary between vendor GEMM and the fused
-block-schedule kernel, the MVP measurement plan, pre-written gates and kill
-criteria, and the first-rung specification for any future implementation
-window. It also records (without building) why the static sector structure
-maps naturally to TPU-style systolic/batched execution.
+The block-packed representation and per-block cuBLAS path were compared with a dense reference contraction at `chi=32..256` across the `t-J`, Hubbard, cylinder, and two-orbital presets. The worst Frobenius-norm difference was **`5.6e-14`**, against tolerances near `1e-9`. CTest has seven correctness targets.
 
-Scope: the eventual MVP is a standalone block-sparse contraction microkernel
-fed synthetic block structures with realistic sector statistics. No DMRG
-code exists here and no physics accuracy claims are made — a contraction
-kernel with a DMRG-shaped workload.
+At `chi=1000`, the generator produced 25 sectors and 105 matched triples for `t-J L=64`, 37/157 for `t-J L=256`, 15/59 for half-filled Hubbard, and 101/461 for the width-four cylinder. The exact `2*m*k*n` cost model showed less extreme concentration than the original cubic proxy, but the measured wall-time conclusion still closed the proposed kernel.
 
-## Status
+This is a contraction workload with DMRG-shaped block structures. It is not a DMRG implementation: there are no ground states, sweeps, or physical-observable accuracy claims.
 
-Rung 1 (DESIGN.md §8) landed 2026-10-25: `include/qnd/profile.hpp` is the
-seeded sector-profile generator (Gaussian sector-weight model, presets for
-t–J L=64/L=256, half-filled Hubbard, width-4 cylinder), single-arena block
-packing (256 B block starts, 32 B padded leading dims), and the SoA
-matched-block schedule; `src/qnd_ref.cu` runs the per-block cuBLAS loop and
-the dense reference contraction and applies gate 0. Gate 0 passes on all
-four presets at chi = 32..256: worst ||diff||_F = 5.6e-14 against
-tolerances of ~1e-9 (1e-12 * ||ref||_F), CTest 7/7.
+## Build and test
 
-Sector census at chi = 1000 (generator convention: unnormalized Gaussian
-weights, cutoff 1e-6 — DESIGN.md's histograms used normalized weights, so
-counts differ only in corner sectors): t–J L=64 25 sectors/105 triples,
-t–J L=256 37/157, half-filled Hubbard 15/59, cylinder 101/461. Under the
-exact matched-triple cost 2*m*k*n the top-1 FLOP shares are 0.51, 0.33,
-0.68, 0.10 — flatter than DESIGN.md's sum-of-m^3 proxy (0.97, 0.87, 0.99,
-0.39) because the complement factor n = d*m_{Q-q} stays large for
-near-center sectors. That is the neighbor-sector coupling the note flagged,
-measured instead of modeled: the 1D profile is still head-dominated, but
-less extremely than the proxy claimed.
+Requires CMake, a CUDA toolchain, and cuBLAS.
 
-Rung 2 — the bucketed-batched cuBLAS comparison path and the fused
-persistent kernel — was not built. Gate 1 (DESIGN.md §6, the
-pre-committed kill rule) was measured 2026-10-26 with
-`src/qnd_gate1.cu` (exact schedule FLOP histogram plus head/tail wall
-split of the per-block cuBLAS loop, tail := max(m,k,n) < 64, median of
-20): the 1D single-band profiles die at production chi per the rule
-(t–J L=64 at chi >= 512, half-filled Hubbard at chi >= 256: top-8 FLOP
-share >= 0.96 with tail wall share <= 3%). The surviving profiles and a
-two-orbital control preset (`two-orb-L64`, 4 U(1) charges, ~2400
-sectors/2145 triples, top-8 = 0.79) show the same wall structure: the
-tail is launch-bound (~3–6 us per tiny GEMM, measured) and falls to
-<= 8% of matvec wall-clock by chi = 512 everywhere, so gate 2's 2x
-full-matvec bar is unreachable for a tail-scoped fused kernel. The
-project closes here with this table as the record (DESIGN.md §6); the
-generator, oracle, and baseline remain as the gated artifact.
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
 
-Sibling repos in the same kernel portfolio:
-[kpm-tightbinding](https://github.com/FireHorseAutumn/kpm-tightbinding),
-[pauli-hamiltonian](https://github.com/FireHorseAutumn/pauli-hamiltonian),
-[lcao-grid-kernel](https://github.com/FireHorseAutumn/lcao-grid-kernel),
-[batched-eigensolver](https://github.com/FireHorseAutumn/batched-eigensolver),
-[afqmc-determinants](https://github.com/FireHorseAutumn/afqmc-determinants).
+`src/qnd_ref.cu` runs the dense-reference comparison. `src/qnd_gate1.cu` measures sector costs and the head/tail wall-time split. The generator and packed schedule live in `include/qnd/profile.hpp`.
+
+[DESIGN.md](DESIGN.md) contains the tensor layout, sector combinatorics, proposed fusion boundary, complete measured outcome, and the reasons no fused kernel was built.

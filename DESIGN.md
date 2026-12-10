@@ -1,7 +1,7 @@
 # DESIGN.md — quantum-number-blocked contraction for DMRG
 
 Status: rung 1 built (generator, dense oracle, per-block cuBLAS baseline,
-gate 0 green — see README status). This note remains the design record: it
+gate 0 green: see section 9). This note remains the design record: it
 fixes the data layout, works the sector combinatorics for the MVP target,
 draws the fusion boundary, and pre-writes the gates and kill criteria so
 that later rungs start from this file without re-deciding anything.
@@ -289,7 +289,7 @@ entire TPU effort.
 
 ## 8. First rung — BUILT 2026-10-25
 
-Rung 1 is built and gate-0 green (see README status for the numbers): the
+Rung 1 is built and gate-0 green (see section 9 for the numbers): the
 seeded profile generator, the dense reference oracle, the per-block cuBLAS
 loop, and gate 0 wired between them, exactly the four items below. One
 refinement the build surfaced: the exact matched-triple cost 2*m*k*n is
@@ -335,3 +335,58 @@ question lives.
 - The D_w used for cost scaling (5–10) is for single-band nearest-neighbor
   MPOs; multi-orbital MPO bond dimensions are much larger and shift the
   contraction-order optimum. Section 3's target is the single-band ordering.
+
+## 9. Recorded implementation and outcome
+
+### Correctness and sector census (2026-10-25)
+
+`include/qnd/profile.hpp` implements the seeded sector-profile generator,
+with presets for `t-J L=64/L=256`, half-filled Hubbard, and a width-four
+cylinder. It packs blocks into one arena with 256 B block starts and 32 B
+padded leading dimensions, then emits a structure-of-arrays matched-block
+schedule.
+
+`src/qnd_ref.cu` runs the per-block cuBLAS loop and the dense reference
+contraction. Gate 0 passes on all four presets at `chi=32..256`: worst
+`||diff||_F = 5.6e-14` against tolerances near `1e-9`, computed as
+`1e-12 * ||ref||_F`. CTest has seven correctness targets.
+
+At `chi=1000`, using the generator's unnormalized Gaussian weights and
+`1e-6` cutoff, the sector and matched-triple counts are:
+
+- `t-J L=64`: 25 sectors and 105 triples.
+- `t-J L=256`: 37 sectors and 157 triples.
+- Half-filled Hubbard: 15 sectors and 59 triples.
+- Width-four cylinder: 101 sectors and 461 triples.
+
+Under the exact matched-triple cost `2*m*k*n`, the top-one FLOP shares are
+0.51, 0.33, 0.68, and 0.10 respectively. These are flatter than the design
+note's original `sum(m^3)` proxy values 0.97, 0.87, 0.99, and 0.39 because
+the complement factor `n = d*m_{Q-q}` remains large near central sectors.
+The one-dimensional profile remains head-dominated, but less extremely than
+the proxy predicted.
+
+### Gate-1 measurement and closure (2026-10-26)
+
+The bucketed-batched cuBLAS comparison and fused persistent kernel were not
+built. `src/qnd_gate1.cu` measured the exact schedule FLOP histogram and the
+head/tail wall-time split of the per-block cuBLAS loop, with tail defined as
+`max(m,k,n) < 64` and wall times taken as medians of 20 repetitions.
+
+The one-dimensional single-band profiles triggered the prewritten closure
+rule at production `chi`:
+
+- `t-J L=64`, `chi>=512`: top-eight FLOP share at least 0.96 and tail wall
+  share at most 3%.
+- Half-filled Hubbard, `chi>=256`: the same top-eight and tail bounds.
+
+The surviving profiles and a two-orbital control (`two-orb-L64`, four U(1)
+charges, approximately 2,400 sectors and 2,145 triples, top-eight share
+0.79) showed the same wall-time structure by `chi=512`. The tail was
+launch-bound at approximately 3 to 6 us per tiny GEMM, but its share fell to
+at most 8% of full matrix-vector wall time everywhere.
+
+That bound makes the prewritten 2x full-operation target unreachable for a
+tail-scoped fused kernel. The project closes with this measurement. The
+generator, dense oracle, and per-block baseline remain as the validated
+artifact.
